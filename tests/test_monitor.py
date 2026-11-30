@@ -58,6 +58,7 @@ class Tests(unittest.TestCase):
         self.assertTrue(install.known_collector(old))
         self.assertTrue(install.known_collector((ROOT/'src/collector.py').read_bytes()))
         self.assertFalse(install.known_collector(old+b'\n# custom modification'))
+        self.assertTrue(install.known_collector((ROOT/'src/legacy/collector-v0.2.1.py').read_bytes()))
     def test_reject_changed_blocks(self):
         j,p=install.plan(JS,PM)
         with self.assertRaises(RuntimeError):install.plan(j.replace('Hardware Monitor · Live','changed'),p,True)

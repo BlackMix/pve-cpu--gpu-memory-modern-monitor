@@ -1,6 +1,6 @@
 # PVE CPU • GPU • Memory Modern Monitor
 
-![Version](https://img.shields.io/badge/version-0.2.1-blue)
+![Version](https://img.shields.io/badge/version-0.2.2-blue)
 ![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9.x-E57000)
 ![Python](https://img.shields.io/badge/Python-3-3776AB)
 ![NVIDIA](https://img.shields.io/badge/NVIDIA-GPU-76B900)
@@ -14,6 +14,8 @@ Real-time hardware monitoring integrated directly into the Proxmox VE host and L
 ![PVE CPU GPU Memory Modern Monitor — visual demonstration](assets/image.png)
 
 *Illustrative promotional image; the metrics and topology displayed by the plugin depend on the server's actual hardware.*
+
+> **v0.2.2:** Restores the independent NVIDIA host metrics query; obtains device minors from the NVIDIA procfs interface by PCI bus ID. Missing minor numbers no longer discard host metrics. NVIDIA query failures are logged at most once per minute. Also fixes the effective CPU set on PVE namespace cgroups (`/ns`), restores a grouped core grid for LXCs, and adds explicitly labelled shared-device GPU utilization alongside container compute VRAM. Per-thread container CPU and exclusive GPU engine usage remain unsupported. Upgrade from an intact v0.2.0/0.2.1 requires only a collector restart.
 
 > **v0.2.1:** Fixes LXC Summary discovery and retries transient insertion failures. Adds browser diagnostics (`window.PVEHardwareMonitor.diagnostics()`). Upgrading from an intact v0.2.0 does not require a PVE service restart.
 
@@ -153,7 +155,7 @@ bash install.sh check
 bash install.sh install
 ```
 
-The installer recognizes the original JavaScript blocks from versions 0.1.0 through 0.1.7 and the current version, and previous collectors/API patches when byte-identical to known versions. Upgrading from 0.1.7 changes the Perl API, so the installer must restart `pvedaemon` and `pveproxy` after its preflight checks. Unknown changes are rejected. No separate hotfixes are required. If the Perl API is unchanged, `pvedaemon` and `pveproxy` are not restarted; the collector is restarted only if necessary.
+The installer recognizes the original JavaScript blocks from versions 0.1.0 through 0.2.1 and the current version, and previous collectors/API patches when byte-identical to known versions. Upgrading from 0.1.7 changes the Perl API, so the installer must restart `pvedaemon` and `pveproxy` after its preflight checks. Unknown changes are rejected. No separate hotfixes are required. If the Perl API is unchanged, `pvedaemon` and `pveproxy` are not restarted; the collector is restarted only if necessary.
 
 ## Management
 

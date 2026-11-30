@@ -43,6 +43,18 @@ class LXC(unittest.TestCase):
         self.assertEqual(m['total'],m['used']+m['cache']+m['free'])
         self.assertIsNone(m['available'])
         self.assertIsNone(c.ct_sample('201',conf+b'\n',self.host,state,prev,12)['cpu']['usage'])
+    def test_pve_namespace_cpuset(self):
+        self.write(self.cg,{'cpuset.cpus.effective':'0-43','cpu.max':'max 100000'})
+        ns=self.cg/'ns';ns.mkdir()
+        self.write(ns,{'cpuset.cpus.effective':'2-9,24-31','cpu.max':'max 100000'})
+        data=c.ct_sample('201',b'cores: 16\n',self.host,{}, {},10)
+        self.assertEqual(data['cpu']['capacity'],16)
+        self.assertEqual(data['cpu']['cores'],8)
+        self.assertEqual([t['id'] for t in data['cpu']['threads']],list(range(2,10))+list(range(24,32)))
+        self.assertTrue(all(t['usage'] is None for t in data['cpu']['threads']))
+    def test_cpu_ids_before_host_snapshot(self):
+        data=c.ct_sample('201',b'',{}, {},{},10)
+        self.assertEqual([t['id'] for t in data['cpu']['threads']],[2,3,24,25])
     def test_parent_limits_and_unlimited(self):
         self.write(self.cg.parent,{'cpu.max':'100000 100000','memory.max':'800'})
         self.assertEqual(c.cpu_capacity(self.cg,{2,3,24,25}),1)
@@ -57,7 +69,7 @@ class LXC(unittest.TestCase):
         self.assertEqual(list(c.mapped_gpus('dev0: /dev/nvidia0',[self.nvidia])),[])
         compute={'buses':{self.nvidia['bus']},'incomplete':set(),'entries':[(self.nvidia['bus'],'/lxc/201/ns',1000,self.cg.stat().st_ino),(self.nvidia['bus'],'/lxc/2010/ns',2000,self.other.stat().st_ino),(self.nvidia['bus'],'/lxc/201/ns',500,-1)]}
         g=c.container_gpu(self.nvidia,self.cg,compute)
-        self.assertEqual(g['vram_used'],1000);self.assertIsNone(g['usage']);self.assertEqual(g['temp'],54)
+        self.assertEqual(g['vram_used'],1000);self.assertIsNone(g['usage']);self.assertEqual(g['temp'],54);self.assertEqual(g['device_usage'],99)
         self.assertEqual(c.container_gpu(self.nvidia,self.other,compute)['vram_used'],2000)
         self.assertIsNone(c.container_gpu(self.nvidia,self.cg,None)['vram_used'])
         compute['incomplete'].add(self.nvidia['bus']);self.assertIsNone(c.container_gpu(self.nvidia,self.cg,compute)['vram_used'])

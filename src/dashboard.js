@@ -1,7 +1,7 @@
 // BEGIN PVE-HARDWARE-MONITOR
 (function () {
     'use strict';
-    const VERSION = '0.2.1';
+    const VERSION = '0.2.2';
     if (window.PVEHardwareMonitor) return;
     const CSS = `
     .phm {display:flow-root; padding:10px; font-size:12px; line-height:1.4; color:inherit;}
@@ -14,6 +14,9 @@
     .phm-value {font-size:18px; font-weight:600; white-space:nowrap; font-variant-numeric:tabular-nums;}
     .phm-cores {display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); grid-auto-rows:1fr; gap:6px; flex:1 0 auto;}
     .phm-core {display:flex; flex-direction:column; justify-content:space-between; border:1px solid rgba(128,128,128,.22); border-radius:5px; padding:6px; min-width:0;}
+    .phm-ct-cores {margin-top:8px; grid-auto-rows:minmax(55px,1fr);}
+    .phm-ct-cores .phm-core {justify-content:flex-start;}
+    .phm-ct-cores .phm-row {font-size:11px; flex-wrap:wrap;}
     .phm-cpu-ids {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;align-content:flex-start;flex:1 0 auto;}
     .phm-cpu-id {border:1px solid rgba(128,128,128,.3);background:rgba(128,128,128,.08);border-radius:4px;padding:5px 8px;font-variant-numeric:tabular-nums;}
     .phm-core-label {font-size:10px; opacity:.7; margin-bottom:3px;}
@@ -64,6 +67,9 @@
         return /^pt(?:[-_]|$)/i.test(selected) ? 'pt-BR' : 'en';
     };
     const ptBR = {
+    "GPU Usage (shared device)": "Uso da GPU (dispositivo compartilhado)",
+    "Allowed": "Permitida",
+    "Allowed logical CPUs grouped by physical core": "CPUs lógicas permitidas agrupadas por núcleo físico",
     "Container CPU": "CPU do container",
     "Allowed logical CPUs (shared)": "CPUs lógicas permitidas (compartilhadas)",
     "Effective CPU capacity": "Capacidade efetiva de CPU",
@@ -193,7 +199,12 @@
     }
     function renderContainerCPU(cpu) {
         const threads=Array.isArray(cpu.threads)?cpu.threads:[];
-        return `<div class="phm-card phm-cpu"><div class="phm-head"><div><div class="phm-title">${t('Container CPU')} · ${esc(cpu.model)}</div><div class="phm-sub">${threads.length?`${esc(cpu.cores)} ${t('cores')} / ${threads.length} ${t('threads')}`:unsupported()}</div></div><div class="phm-value" style="color:${loadColor(cpu.usage)}">${ptxt(cpu.usage)}</div></div>${gpuMetric(t('CPU utilization relative to capacity'),cpu.usage,ptxt(cpu.usage))}${row(t('Effective CPU capacity'),valid(cpu.capacity)?cpu.capacity.toFixed(2):unsupported())}<div class="phm-line"></div><div class="phm-sub">${t('Allowed logical CPUs (shared)')}</div><div class="phm-cpu-ids">${threads.map(x=>`<span class="phm-cpu-id" title="${t('Socket')} ${esc(x.socket)} · ${t('Hardware core ID')} ${esc(x.core)}">CPU ${esc(String(x.id).padStart(2,'0'))}</span>`).join('')||unsupported()}</div><div class="phm-note">${t('Per-thread container utilization')}: ${unsupported()}</div></div>`;
+        const groups=new Map();
+        threads.forEach(x=>{const key=`${x.socket}:${x.core}`;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(x);});
+        const ordered=[...groups.values()].map(xs=>xs.slice().sort((a,b)=>Number(a.id)-Number(b.id))).sort((a,b)=>Number(a[0].socket)-Number(b[0].socket)||Number(a[0].id)-Number(b[0].id));
+        const multipleSockets=new Set(threads.map(x=>String(x.socket))).size>1;
+        const body=ordered.map((xs,i)=>`<div class="phm-core"><div class="phm-core-label" title="${t('Socket')} ${esc(xs[0].socket)} · ${t('Hardware core ID')} ${esc(xs[0].core)}">${multipleSockets?`${t('Socket')} ${esc(xs[0].socket)} · `:''}${t('Core')} ${String(i).padStart(2,'0')}</div>${xs.map(x=>`<div title="${esc(t('Per-thread container utilization')+': '+unsupported())}">${row(`CPU ${esc(String(x.id).padStart(2,'0'))}`,`<span class="phm-sub">${t('Allowed')}</span>`)}</div>`).join('')}</div>`).join('');
+        return `<div class="phm-card phm-cpu"><div class="phm-head"><div><div class="phm-title">${t('Container CPU')} · ${esc(cpu.model)}</div><div class="phm-sub">${threads.length?`${esc(cpu.cores)} ${t('cores')} / ${threads.length} ${t('threads')}`:unsupported()}</div></div><div class="phm-value" style="color:${loadColor(cpu.usage)}">${ptxt(cpu.usage)}</div></div>${gpuMetric(t('CPU utilization relative to capacity'),cpu.usage,ptxt(cpu.usage))}${row(t('Effective CPU capacity'),valid(cpu.capacity)?cpu.capacity.toFixed(2):unsupported())}<div class="phm-line"></div><div class="phm-sub">${t('Allowed logical CPUs grouped by physical core')}</div><div class="phm-cores phm-ct-cores">${body||unsupported()}</div><div class="phm-note">${t('Per-thread container utilization')}: ${unsupported()}</div></div>`;
     }
     function renderContainerMemory(m) {
         const fields=[['used','Used excluding cache'],['cache','File and reclaimable slab cache'],['free','Headroom to limit']];
@@ -216,7 +227,7 @@
             const brand = {NVIDIA:['#76b900','#76b90012'],AMD:['#e74b48','#e74b4812'],Intel:['#2797e8','#2797e812']}[vendor];
             const vrText = valid(g.vram_used)||valid(g.vram_total) ? `${mib(g.vram_used)} / ${mib(g.vram_total)}` : unsupported();
             const powerText = valid(g.power)||valid(g.power_limit) ? `${unit(g.power,'W')} / ${unit(g.power_limit,'W')}` : unsupported();
-            return `<div class="phm-gpu" style="--phm-brand:${brand[0]};--phm-tint:${brand[1]}"><div class="phm-gpu-brand"><span class="phm-brand-badge">${brandIcons[vendor]}</span><span>${lang()==='pt-BR'?`GPU ${vendor}`:`${vendor} GPU`}</span></div><div class="phm-title">${esc(g.name)}</div><div class="phm-sub">${t('Driver')} ${esc(g.driver||unsupported())} · PCI ${esc(g.bus)}</div>${g.passthrough?`<div class="phm-note">${t('PCI passthrough · host telemetry not supported')}</div>`:''}${ct?`<div class="phm-note">${t('Shared device sensors, not container consumption')}</div>`:''}${gpuMetric(t(ct?'GPU Usage (container)':'GPU Usage'),g.usage,ptxt(g.usage))}${vendor==='Intel'&&g.driver==='i915'&&valid(g.usage)?`<div class="phm-sub">${t('Intel usage: busiest engine (i915)')}</div>`:''}${gpuMetric(t(ct?(g.compute_only?'Compute VRAM (container) / device total':'VRAM (container) / device total'):'VRAM'),vram,vrText)}${ct&&g.compute_only?`<div class="phm-note">${t('NVIDIA compute allocations only; graphics and driver overhead are excluded.')}</div>`:''}<div class="phm-gpu-history"><div class="phm-history-head"><span>${t(ct&&g.compute_only?'Compute VRAM history':'VRAM history')} · ${valid(vram)?series.length:0}/60</span><span>${ptxt(vram)}</span></div>${draw}</div>${gpuMetric(t(ct?'Temperature (device)':'Temperature'),pct(g.temp,GPU_TEMP_REFERENCE),unit(g.temp,'°C'))}${gpuMetric(t(ct?'Fan (device)':'Fan'),g.fan,ptxt(g.fan),'#388bd4')}${gpuMetric(t(ct?'Power (device)':'Power'),pct(g.power,g.power_limit),powerText)}</div>`;
+            return `<div class="phm-gpu" style="--phm-brand:${brand[0]};--phm-tint:${brand[1]}"><div class="phm-gpu-brand"><span class="phm-brand-badge">${brandIcons[vendor]}</span><span>${lang()==='pt-BR'?`GPU ${vendor}`:`${vendor} GPU`}</span></div><div class="phm-title">${esc(g.name)}</div><div class="phm-sub">${t('Driver')} ${esc(g.driver||unsupported())} · PCI ${esc(g.bus)}</div>${g.passthrough?`<div class="phm-note">${t('PCI passthrough · host telemetry not supported')}</div>`:''}${ct?`<div class="phm-note">${t('Shared device sensors, not container consumption')}</div>`:''}${gpuMetric(t(ct?'GPU Usage (container)':'GPU Usage'),g.usage,ptxt(g.usage))}${ct?gpuMetric(t('GPU Usage (shared device)'),g.device_usage,ptxt(g.device_usage)):''}${vendor==='Intel'&&g.driver==='i915'&&valid(g.usage)?`<div class="phm-sub">${t('Intel usage: busiest engine (i915)')}</div>`:''}${gpuMetric(t(ct?(g.compute_only?'Compute VRAM (container) / device total':'VRAM (container) / device total'):'VRAM'),vram,vrText)}${ct&&g.compute_only?`<div class="phm-note">${t('NVIDIA compute allocations only; graphics and driver overhead are excluded.')}</div>`:''}<div class="phm-gpu-history"><div class="phm-history-head"><span>${t(ct&&g.compute_only?'Compute VRAM history':'VRAM history')} · ${valid(vram)?series.length:0}/60</span><span>${ptxt(vram)}</span></div>${draw}</div>${gpuMetric(t(ct?'Temperature (device)':'Temperature'),pct(g.temp,GPU_TEMP_REFERENCE),unit(g.temp,'°C'))}${gpuMetric(t(ct?'Fan (device)':'Fan'),g.fan,ptxt(g.fan),'#388bd4')}${gpuMetric(t(ct?'Power (device)':'Power'),pct(g.power,g.power_limit),powerText)}</div>`;
         }).join('');
         const legend=`<div class="phm-legend phm-gpu-scale" aria-label="${t('GPU utilization colors')}">${[[0,'&lt;30%'],[30,'30–&lt;55%'],[55,'55–&lt;90%'],[90,'≥90%']].map(([v,label])=>`<span><i class="phm-dot" style="background:${heatColor(v)}"></i>${label}</span>`).join('')}</div>`;
         return `<div class="phm-card phm-gpu-card"><div class="phm-head"><div><div class="phm-title"><i class="fa fa-tachometer" aria-hidden="true"></i>${t('GPU Monitoring')}</div><div class="phm-sub">${t(ct?'Container GPU access · configured devices':'Live hardware metrics')}</div></div></div>${cards||`<div class="phm-note">${t(ct&&!data.gpu_error?'No mapped GPU detected':'GPU sampling unavailable')}</div>`}${cards?legend:''}<div class="phm-note">${t('Temperature scale: 0–85 °C (visual reference, not a thermal alarm). VRAM history: up to 60 samples in this view, not stored on disk.')}</div></div>`;

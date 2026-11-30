@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# PVE Hardware Monitor v0.2.1 — readable installer (no embedded payload).
+# PVE Hardware Monitor v0.2.2 — readable installer (no embedded payload).
 # Run from a reviewed checkout for an offline installation.
 # A standalone copy downloads one source archive from the official repository.
 set -euo pipefail
 umask 077
 
-readonly VERSION='0.2.1'
+readonly VERSION='0.2.2'
 readonly REPO='BlackMix/pve-cpu--gpu-memory-modern-monitor'
 
 usage() {

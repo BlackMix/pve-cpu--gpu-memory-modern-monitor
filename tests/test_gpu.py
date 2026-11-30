@@ -1,4 +1,4 @@
-import sys, tempfile, unittest
+import sys, tempfile, unittest, subprocess
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -37,8 +37,27 @@ class GPU(unittest.TestCase):
         self.assertIsNone(c.intel_engine_usage('[{"engines":{"Render":{"busy":null}}}]'))
         self.assertEqual(c.intel_engine_usage('[{"engines":{"Render":{"busy":0}}}]'),0)
     def test_nvidia_bus(self):
-        with patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'),patch.object(c.subprocess,'run',return_value=SimpleNamespace(stdout='0, RTX 3090, 00000000:03:00.0, 620.73.04, 0, 1, 24576, 44, N/A, 49, 390, 0\n')):
+        with patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'),patch.object(c.subprocess,'run',return_value=SimpleNamespace(stdout='0, RTX 3090, 00000000:03:00.0, 620.73.04, 0, 1, 24576, 44, N/A, 49, 390\n')):
             g=c.query_nvidia()[0]
         self.assertEqual(g['bus'],'0000:03:00.0');self.assertEqual(g['usage'],0);self.assertIsNone(g['fan'])
+
+    def test_minor_missing_does_not_break_host(self):
+        row='0, RTX 3090, 00000000:03:00.0, 620.73.04, 97, 22000, 24576, 54, 56, 168, 390\n'
+        with tempfile.TemporaryDirectory() as d, patch.object(c,'NVIDIA_PROC',Path(d)), patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'), patch.object(c.subprocess,'run',return_value=SimpleNamespace(stdout=row)) as query:
+            g=c.query_nvidia()[0]
+            self.assertNotIn('minor_number',query.call_args.args[0][1])
+            self.assertIsNone(g['minor']); self.assertEqual(g['usage'],97); self.assertEqual(g['vram_used'],22000)
+            self.assertEqual(list(c.mapped_gpus('dev0: /dev/nvidia0',[g])),[])
+            p=Path(d)/'0000:03:00.0'; p.mkdir(); (p/'information').write_text('Model: RTX 3090\nDevice Minor: 7\n')
+            g=c.query_nvidia()[0]
+            self.assertEqual(g['minor'],'7'); self.assertEqual(g['index'],'0')
+            self.assertEqual(list(c.mapped_gpus('dev0: /dev/nvidia7',[g])),[g])
+            self.assertEqual(list(c.mapped_gpus('dev0: /dev/nvidia0',[g])),[])
+
+    def test_nvidia_error_logged(self):
+        err=subprocess.CalledProcessError(2,['nvidia-smi'],stderr='test failure')
+        with patch.object(c,'_nvidia_last_warning',None),patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'),patch.object(c.subprocess,'run',side_effect=err), self.assertLogs(c.LOG,level='WARNING') as logs:
+            self.assertEqual(c.query_nvidia(),[]); self.assertEqual(c.query_nvidia(),[])
+        self.assertEqual(len(logs.output),1); self.assertIn('test failure',logs.output[0])
 
 if __name__=='__main__':unittest.main()

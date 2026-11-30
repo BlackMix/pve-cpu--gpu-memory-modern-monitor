@@ -117,7 +117,7 @@ def arc_size():
             return int(f[2])
     return None
 
-GPU_FIELDS = ('index','name','pci.bus_id','driver_version','utilization.gpu','memory.used','memory.total','temperature.gpu','fan.speed','power.draw','power.limit','minor_number')
+GPU_FIELDS = ('index','name','pci.bus_id','driver_version','utilization.gpu','memory.used','memory.total','temperature.gpu','fan.speed','power.draw','power.limit')
 PCI = Path('/sys/bus/pci/devices')
 VENDORS = {'0x10de':'NVIDIA', '0x1002':'AMD', '0x8086':'Intel'}
 METRICS = ('usage','vram_used','vram_total','temp','fan','power','power_limit')
@@ -156,7 +156,31 @@ def discover_gpus():
         cards = sorted(c for c in (p/'drm').glob('card*') if re.fullmatch(r'card\d+',c.name))
         devices[bus] = (p, cards, dict(bus=bus, vendor=vendor, name=pci_name(bus,vendor,read(p/'device')),driver=driver,
                                      passthrough=driver in ('vfio-pci','pci-stub'), **dict.fromkeys(METRICS)))
+        if vendor == 'NVIDIA' and driver == 'nvidia':
+            devices[bus][2]['minor'] = nvidia_minor(bus)
     return devices
+
+
+NVIDIA_PROC = Path('/proc/driver/nvidia/gpus')
+_nvidia_last_warning = None
+
+
+def nvidia_minor(bus):
+    # The NVML enumeration index is not the device minor. Match by PCI bus.
+    if not re.fullmatch(r'[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', bus):
+        return None
+    text = read(NVIDIA_PROC / bus / 'information')
+    match = re.search(r'^Device Minor:\s*([0-9]+)\s*$', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def nvidia_warning(message):
+    # Avoid writing the same failure to the journal every two seconds.
+    global _nvidia_last_warning
+    now = time.monotonic()
+    if _nvidia_last_warning is None or now - _nvidia_last_warning >= 60:
+        LOG.warning('NVIDIA metrics: %s', message)
+        _nvidia_last_warning = now
 
 
 def query_nvidia():
@@ -169,14 +193,19 @@ def query_nvidia():
         result = []
         for row in csv.reader(p.stdout.splitlines(), skipinitialspace=True):
             if len(row) != len(GPU_FIELDS):
+                nvidia_warning('Unexpected CSV field count; inspect nvidia-smi output.')
                 continue
-            idx, name, bus, driver, usage, used, total, temp, fan, power, limit, minor = row
-            result.append(dict(index=idx, minor=minor.strip() if minor.strip().isdigit() else None, name=name, bus=canonical_bus(bus), vendor='NVIDIA', driver=driver, usage=number(usage),
+            idx, name, bus, driver, usage, used, total, temp, fan, power, limit = (field.strip() for field in row)
+            bus = canonical_bus(bus)
+            result.append(dict(index=idx, minor=nvidia_minor(bus), name=name, bus=bus, vendor='NVIDIA', driver=driver, usage=number(usage),
                 vram_used=number(used), vram_total=number(total), temp=number(temp), fan=number(fan),
                 power=number(power), power_limit=number(limit),passthrough=False))
         return result
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except subprocess.CalledProcessError as error:
+        nvidia_warning(f'nvidia-smi exited {error.returncode}: {(error.stderr or error.stdout or "no error output").strip()[:500]}')
+    except (OSError, subprocess.SubprocessError) as error:
+        nvidia_warning(str(error))
+    return []
 
 
 def scaled(path, divisor=1):
@@ -427,7 +456,7 @@ def container_gpu(g, cg, compute):
     # Only the physical capacity and explicitly labelled physical sensors are reused.
     # Never copy the host GPU utilization/VRAM usage to a CT.
     result = {k:g.get(k) for k in ('bus','vendor','name','driver','vram_total','temp','fan','power','power_limit')}
-    result.update(usage=None,vram_used=None,shared=True,compute_only=g.get('vendor')=='NVIDIA')
+    result.update(usage=None,device_usage=g.get('usage') if cg is not None else None,vram_used=None,shared=True,compute_only=g.get('vendor')=='NVIDIA')
     if cg is None:
         for key in ('temp','fan','power','power_limit'):
             result[key] = None
@@ -445,8 +474,11 @@ def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
     status = 'running' if cg is not None else 'unavailable'
     threads, usage, capacity, mem = [], None, None, dict.fromkeys(('total','current','used','cache','buffers','free','available','swap_total','swap_used','anon','shmem','kernel'))
     if cg is not None:
-        allowed = cpu_list(read(cg/'cpuset.cpus.effective'))
-        capacity = cpu_capacity(cg,allowed)
+        # PVE 9 sets the payload affinity on /ns while the parent can retain
+        # every host CPU. Use the namespace cpuset, not the parent's.
+        payload = cg/'ns' if (cg/'ns'/'cpuset.cpus.effective').is_file() else cg
+        allowed = cpu_list(read(payload/'cpuset.cpus.effective'))
+        capacity = cpu_capacity(payload,allowed)
         usage_usec = kv_counters(read(cg/'cpu.stat')).get('usage_usec')
         identity = (cg.stat().st_ino,hashlib.sha256(config_bytes).hexdigest())
         old = previous.get(vmid)
@@ -454,15 +486,17 @@ def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
             usage = round(100*(usage_usec-old[1])/((now-old[2])*1e6*capacity),1)
         previous[vmid] = (identity,usage_usec,now,capacity)
         # IDs / topology are host IDs, not exclusive core ownership or per-thread load.
-        threads = [{**t,'usage':None,'mhz':None} for t in host_cpu.get('threads',[]) if t['id'] in allowed]
+        topo = {t['id']:t for t in host_cpu.get('threads',[])}
+        threads = [{**topo.get(i,{'id':i,'socket':'?','core':str(i)}),'usage':None,'mhz':None} for i in sorted(allowed)]
         mem = ct_memory(cg)
     else:
         previous.pop(vmid,None)
     fresh_gpu = gpu_state.get('gpu_timestamp') is not None and time.time()-gpu_state['gpu_timestamp'] <= 15
-    gpus = [container_gpu(g,cg,gpu_state.get('compute') if fresh_gpu and cg is not None else None) for g in mapped_gpus(config,gpu_state.get('gpus',[]) if fresh_gpu else [])]
+    fresh_compute = gpu_state.get('compute_timestamp') is not None and time.time()-gpu_state['compute_timestamp'] <= 15
+    gpus = [container_gpu(g,cg,gpu_state.get('compute') if fresh_gpu and fresh_compute and cg is not None else None) for g in mapped_gpus(config,gpu_state.get('gpus',[]) if fresh_gpu else [])]
     return dict(version=1,scope='lxc',vmid=int(vmid),status=status,timestamp=time.time(),config_sha256=hashlib.sha256(config_bytes).hexdigest(),
                 cpu=dict(model=host_cpu.get('model','CPU'),cores=len({(t['socket'],t['core']) for t in threads}),threads=threads,usage=usage,capacity=capacity,temperatures=[]),
-                memory=mem,gpus=gpus,gpu_timestamp=gpu_state.get('gpu_timestamp'),gpu_error=gpu_state.get('gpu_error') if fresh_gpu else 'sampling_unavailable')
+                memory=mem,gpus=gpus,gpu_timestamp=gpu_state.get('compute_timestamp') or gpu_state.get('gpu_timestamp'),gpu_error=gpu_state.get('gpu_error') if fresh_gpu else 'sampling_unavailable')
 
 
 def write_snapshot(path,data,mode=0o644):
@@ -509,13 +543,21 @@ def gpu_worker(state, lock):
     while True:
         try:
             gpus, error = query_gpus()
-            compute = nvidia_compute_sample(gpus)
+            # Host telemetry must survive an attribution failure independently.
             with lock:
-                state.update(gpus=gpus, gpu_error=error, gpu_timestamp=time.time(), compute=compute)
+                state.update(gpus=gpus, gpu_error=error, gpu_timestamp=time.time())
+            try:
+                compute = nvidia_compute_sample(gpus)
+            except Exception:
+                LOG.exception('NVIDIA container attribution failed')
+                compute = None
+            with lock:
+                state['compute'] = compute
+                state['compute_timestamp'] = time.time()
         except Exception:
             LOG.exception('GPU sampling failed')
             with lock:
-                state.update(gpus=[],gpu_error='sampling_failed',gpu_timestamp=time.time(),compute=None)
+                state.update(gpus=[],gpu_error='sampling_failed',gpu_timestamp=time.time(),compute=None,compute_timestamp=None)
         time.sleep(2)
 
 
