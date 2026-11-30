@@ -117,7 +117,7 @@ def arc_size():
             return int(f[2])
     return None
 
-GPU_FIELDS = ('index','name','pci.bus_id','driver_version','utilization.gpu','memory.used','memory.total','temperature.gpu','fan.speed','power.draw','power.limit')
+GPU_FIELDS = ('index','name','pci.bus_id','driver_version','utilization.gpu','memory.used','memory.total','temperature.gpu','fan.speed','power.draw','power.limit','minor_number')
 PCI = Path('/sys/bus/pci/devices')
 VENDORS = {'0x10de':'NVIDIA', '0x1002':'AMD', '0x8086':'Intel'}
 METRICS = ('usage','vram_used','vram_total','temp','fan','power','power_limit')
@@ -170,8 +170,8 @@ def query_nvidia():
         for row in csv.reader(p.stdout.splitlines(), skipinitialspace=True):
             if len(row) != len(GPU_FIELDS):
                 continue
-            idx, name, bus, driver, usage, used, total, temp, fan, power, limit = row
-            result.append(dict(index=idx, name=name, bus=canonical_bus(bus), vendor='NVIDIA', driver=driver, usage=number(usage),
+            idx, name, bus, driver, usage, used, total, temp, fan, power, limit, minor = row
+            result.append(dict(index=idx, minor=minor.strip() if minor.strip().isdigit() else None, name=name, bus=canonical_bus(bus), vendor='NVIDIA', driver=driver, usage=number(usage),
                 vram_used=number(used), vram_total=number(total), temp=number(temp), fan=number(fan),
                 power=number(power), power_limit=number(limit),passthrough=False))
         return result
@@ -270,16 +270,252 @@ def query_gpus():
     return sorted(result,key=lambda g:g['bus']), None
 
 
+# LXC metrics: read host cgroup v2 counters, never execute code inside a guest.
+CGROUP = Path('/sys/fs/cgroup')
+CT_CONFIG = Path('/etc/pve/local/lxc')
+PROC = Path('/proc')
+
+
+def kv_counters(text):
+    result = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[1].isdigit():
+            result[f[0]] = int(f[1])
+    return result
+
+
+def int_file(path):
+    value = read(path)
+    return int(value) if value.isdigit() else None
+
+
+def cpu_list(text):
+    result = set()
+    for part in text.split(','):
+        if re.fullmatch(r'\d+(?:-\d+)?', part):
+            lo, _, hi = part.partition('-')
+            a, b = int(lo), int(hi or lo)
+            if 0 <= a <= b <= 65535:
+                result.update(range(a, b+1))
+    return result
+
+
+def ct_cgroup(vmid):
+    # PVE's default lxc/<id> and upstream LXC's lxc.payload.<id>.
+    # Refuse unrelated cgroups and inactive payloads.
+    for p in (CGROUP/'lxc'/str(vmid), CGROUP/f'lxc.payload.{vmid}', CGROUP/'lxc.payload'/str(vmid)):
+        if (p/'cpu.stat').is_file() and kv_counters(read(p/'cgroup.events')).get('populated') == 1:
+            return p
+    return None
+
+
+def limits_path(cg):
+    while cg != CGROUP and CGROUP in cg.parents:
+        yield cg
+        cg = cg.parent
+
+
+def effective_limit(cg, filename):
+    values = [v for p in limits_path(cg) if (v := int_file(p/filename)) is not None]
+    return min(values) if values else None
+
+
+def cpu_capacity(cg, allowed):
+    quotas = []
+    for p in limits_path(cg):
+        fields = read(p/'cpu.max').split()
+        if len(fields) == 2 and all(v.isdigit() for v in fields) and int(fields[1]) > 0:
+            quotas.append(int(fields[0])/int(fields[1]))
+    return min([len(allowed), *quotas]) if allowed else None
+
+
+def ct_memory(cg):
+    current = int_file(cg/'memory.current')
+    total = effective_limit(cg, 'memory.max')
+    stats = kv_counters(read(cg/'memory.stat'))
+    cache = min(current, max(0,stats['file']-stats.get('shmem',0))+stats.get('slab_reclaimable',0)) if current is not None and 'file' in stats else None
+    return dict(total=total, current=current, used=current-cache if cache is not None else None,
+                cache=cache, buffers=None, free=max(0,total-current) if total is not None and current is not None else None,
+                available=None, swap_total=effective_limit(cg,'memory.swap.max'), swap_used=int_file(cg/'memory.swap.current'),
+                anon=stats.get('anon'), shmem=stats.get('shmem'), kernel=stats.get('kernel'))
+
+
+def configured_gpu_paths(config):
+    """Only explicit active device mappings; a cgroup allow rule alone is not evidence."""
+    paths = set()
+    for line in config.splitlines():
+        if line.startswith('['):
+            break # snapshots / pending config are not live mappings
+        m = re.match(r'^dev\d+:\s*(?:path=)?([^,\s]+)',line)
+        if not m:
+            m = re.match(r'^lxc\.mount\.entry:\s*(\S+)',line)
+        if m:
+            path = m.group(1)
+            if re.fullmatch(r'/dev/(?:nvidia\d+|dri(?:/(?:card\d+|renderD\d+))?)',path):
+                paths.add(path)
+    return paths
+
+
+def mapped_gpus(config, gpus):
+    paths = configured_gpu_paths(config)
+    for g in gpus:
+        if g.get('passthrough'):
+            continue # VFIO device is not a shared LXC device
+        minor = str(g.get('minor',''))
+        nvidia_match = g.get('vendor')=='NVIDIA' and minor.isdigit() and f'/dev/nvidia{minor}' in paths
+        bus = g.get('bus','')
+        if not re.fullmatch(r'[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]',bus):
+            continue
+        drm = {f'/dev/dri/{p.name}' for p in (PCI/bus/'drm').glob('*') if re.fullmatch(r'card\d+|renderD\d+',p.name)}
+        if nvidia_match or paths.intersection(drm) or ('/dev/dri' in paths and drm):
+            yield g
+
+
+def process_cgroup(pid):
+    if not str(pid).isdigit():
+        return None
+    for line in read(PROC/str(pid)/'cgroup').splitlines():
+        if line.startswith('0::/'):
+            return line[3:]
+    return None
+
+
+def nvidia_compute_sample(gpus):
+    """Observed compute allocations only, not graphics, reserved memory or SM utilization."""
+    import csv
+    if not any(g.get('vendor')=='NVIDIA' and not g.get('passthrough') for g in gpus):
+        return None
+    exe = shutil.which('nvidia-smi',path=BIN_PATH)
+    if not exe:
+        return None
+    def query(arg):
+        result = subprocess.run([exe,arg,'--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=3,check=True,env={**os.environ,'LC_ALL':'C'})
+        return list(csv.reader(result.stdout.splitlines(),skipinitialspace=True))
+    try:
+        buses = {row[0].strip():canonical_bus(row[1].strip()) for row in query('--query-gpu=uuid,pci.bus_id') if len(row)==2}
+        rows = query('--query-compute-apps=gpu_uuid,pid,used_gpu_memory')
+        entries = []
+        incomplete = set()
+        for row in rows:
+            if not row or not any(row):
+                continue
+            if len(row)!=3 or row[0].strip() not in buses:
+                return None # unsupported output, not an idle GPU
+            bus = buses[row[0].strip()]
+            cg = process_cgroup(row[1].strip())
+            mem = number(row[2].strip())
+            if cg is None or mem is None or mem < 0:
+                incomplete.add(bus)
+                continue
+            owner = re.match(r'^/(?:lxc/|lxc\.payload[./])([0-9]+)(?:/|$)',cg)
+            if owner:
+                root = ct_cgroup(owner.group(1))
+                if root is not None:
+                    prefix = '/' + str(root.relative_to(CGROUP))
+                    if cg==prefix or cg.startswith(prefix+'/'):
+                        try:
+                            entries.append((bus,cg,mem,root.stat().st_ino))
+                        except OSError:
+                            incomplete.add(bus)
+        return dict(buses=set(buses.values()), entries=entries, incomplete=incomplete)
+    except (OSError,subprocess.SubprocessError,ValueError):
+        return None
+
+
+def container_gpu(g, cg, compute):
+    # Only the physical capacity and explicitly labelled physical sensors are reused.
+    # Never copy the host GPU utilization/VRAM usage to a CT.
+    result = {k:g.get(k) for k in ('bus','vendor','name','driver','vram_total','temp','fan','power','power_limit')}
+    result.update(usage=None,vram_used=None,shared=True,compute_only=g.get('vendor')=='NVIDIA')
+    if cg is None:
+        for key in ('temp','fan','power','power_limit'):
+            result[key] = None
+    if compute and g.get('vendor')=='NVIDIA' and cg is not None and g['bus'] in compute['buses'] and g['bus'] not in compute['incomplete']:
+        prefix = '/' + str(cg.relative_to(CGROUP))
+        generation = cg.stat().st_ino
+        result['vram_used'] = sum(mem for bus,path,mem,inode in compute['entries'] if bus==g['bus'] and inode==generation and (path==prefix or path.startswith(prefix+'/')))
+    return result
+
+
+def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
+    import hashlib
+    config = config_bytes.decode('utf-8',errors='replace')
+    cg = ct_cgroup(vmid)
+    status = 'running' if cg is not None else 'unavailable'
+    threads, usage, capacity, mem = [], None, None, dict.fromkeys(('total','current','used','cache','buffers','free','available','swap_total','swap_used','anon','shmem','kernel'))
+    if cg is not None:
+        allowed = cpu_list(read(cg/'cpuset.cpus.effective'))
+        capacity = cpu_capacity(cg,allowed)
+        usage_usec = kv_counters(read(cg/'cpu.stat')).get('usage_usec')
+        identity = (cg.stat().st_ino,hashlib.sha256(config_bytes).hexdigest())
+        old = previous.get(vmid)
+        if old and old[0]==identity and usage_usec is not None and old[1] is not None and capacity and capacity==old[3] and now>old[2] and usage_usec>=old[1]:
+            usage = round(100*(usage_usec-old[1])/((now-old[2])*1e6*capacity),1)
+        previous[vmid] = (identity,usage_usec,now,capacity)
+        # IDs / topology are host IDs, not exclusive core ownership or per-thread load.
+        threads = [{**t,'usage':None,'mhz':None} for t in host_cpu.get('threads',[]) if t['id'] in allowed]
+        mem = ct_memory(cg)
+    else:
+        previous.pop(vmid,None)
+    fresh_gpu = gpu_state.get('gpu_timestamp') is not None and time.time()-gpu_state['gpu_timestamp'] <= 15
+    gpus = [container_gpu(g,cg,gpu_state.get('compute') if fresh_gpu and cg is not None else None) for g in mapped_gpus(config,gpu_state.get('gpus',[]) if fresh_gpu else [])]
+    return dict(version=1,scope='lxc',vmid=int(vmid),status=status,timestamp=time.time(),config_sha256=hashlib.sha256(config_bytes).hexdigest(),
+                cpu=dict(model=host_cpu.get('model','CPU'),cores=len({(t['socket'],t['core']) for t in threads}),threads=threads,usage=usage,capacity=capacity,temperatures=[]),
+                memory=mem,gpus=gpus,gpu_timestamp=gpu_state.get('gpu_timestamp'),gpu_error=gpu_state.get('gpu_error') if fresh_gpu else 'sampling_unavailable')
+
+
+def write_snapshot(path,data,mode=0o644):
+    tmp = path.with_suffix('.tmp')
+    with tmp.open('w') as f:
+        json.dump(data,f,allow_nan=False,separators=(',',':'))
+    os.chmod(tmp,mode)
+    os.replace(tmp,path)
+
+
+def ct_worker(state,lock):
+    directory = OUT.parent/'lxc'
+    directory.mkdir(mode=0o700,exist_ok=True)
+    os.chmod(directory,0o700)
+    previous = {}
+    while True:
+        start = time.monotonic()
+        seen = set()
+        try:
+            with lock:
+                gpu = dict(state)
+                host_cpu = gpu.pop('host_cpu',{})
+            for conf in CT_CONFIG.glob('*.conf'):
+                if not conf.stem.isdigit():
+                    continue
+                vmid = conf.stem
+                try:
+                    data = ct_sample(vmid,conf.read_bytes(),host_cpu,gpu,previous,time.monotonic())
+                    write_snapshot(directory/f'{vmid}.json',data,0o600)
+                    seen.add(vmid)
+                except (OSError,ValueError):
+                    previous.pop(vmid,None)
+            for path in directory.glob('*.json'):
+                if path.stem not in seen:
+                    path.unlink(missing_ok=True)
+            for vmid in set(previous)-seen:
+                previous.pop(vmid,None)
+        except Exception:
+            LOG.exception('LXC sampling failed')
+        time.sleep(max(.05,1-(time.monotonic()-start)))
+
+
 def gpu_worker(state, lock):
     while True:
         try:
             gpus, error = query_gpus()
+            compute = nvidia_compute_sample(gpus)
             with lock:
-                state.update(gpus=gpus, gpu_error=error, gpu_timestamp=time.time())
+                state.update(gpus=gpus, gpu_error=error, gpu_timestamp=time.time(), compute=compute)
         except Exception:
             LOG.exception('GPU sampling failed')
             with lock:
-                state.update(gpus=[],gpu_error='sampling_failed',gpu_timestamp=time.time())
+                state.update(gpus=[],gpu_error='sampling_failed',gpu_timestamp=time.time(),compute=None)
         time.sleep(2)
 
 
@@ -289,6 +525,7 @@ def main():
     state = dict(gpus=[], gpu_error=None, gpu_timestamp=None)
     lock = threading.Lock()
     threading.Thread(target=gpu_worker, args=(state,lock), daemon=True).start()
+    threading.Thread(target=ct_worker, args=(state,lock), daemon=True).start()
     old = stat(read('/proc/stat'))
     while True:
         start = time.monotonic()
@@ -309,14 +546,12 @@ def main():
             m = memory(read('/proc/meminfo'))
             m['zfs_arc'] = arc_size()
             with lock:
-                gpu = dict(state)
+                gpu = {k:state[k] for k in ('gpus','gpu_error','gpu_timestamp')}
             data = dict(version=1, timestamp=time.time(), cpu=dict(model=model, usage=aggregate, threads=threads,
                        cores=len({(t['socket'],t['core']) for t in threads}), temperatures=temperatures()), memory=m, **gpu)
-            tmp = OUT.with_suffix('.tmp')
-            with tmp.open('w') as f:
-                json.dump(data,f,allow_nan=False,separators=(',',':'))
-            os.chmod(tmp,0o644)
-            os.replace(tmp,OUT)
+            with lock:
+                state['host_cpu'] = data['cpu']
+            write_snapshot(OUT,data)
         except Exception:
             LOG.exception('Sampling failed; previous snapshot retained')
         time.sleep(max(0.05,1-(time.monotonic()-start)))

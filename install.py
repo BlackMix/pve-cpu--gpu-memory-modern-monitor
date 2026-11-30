@@ -41,13 +41,17 @@ def plan(js, pm, uninstall=False):
     known = [jblock] + [path.read_text() for path in sorted((SRC/'legacy').glob('dashboard-*.js'))]
     existing = next((block for block in known if block in js), jblock)
     j = remove_block(js, existing, 'JavaScript')
-    p = remove_block(pm, pblock, 'Perl')
+    known_pm = [pblock] + [path.read_text() for path in sorted((SRC/'legacy').glob('endpoint-*.pm'))]
+    existing_pm = next((block for block in known_pm if block in pm), pblock)
+    p = remove_block(pm, existing_pm, 'Perl')
     if uninstall:
         return j,p
     if len(re.findall(r"Ext\.define\(['\"]PVE\.node\.Summary['\"]",j)) != 1 or 'pveSelNode' not in j or not re.search(r"alias\s*:\s*['\"]widget\.pveNodeSummary['\"]",j):
         raise RuntimeError('PVE.node.Summary class not found exactly once; unsupported JavaScript layout.')
-    if re.search(r"path\s*=>\s*['\"]hardware-monitor['\"]",p):
+    if re.search(r"path\s*=>\s*['\"]hardware-monitor(?:-lxc)?['\"]",p):
         raise RuntimeError('hardware-monitor API path already exists; refusing to overwrite.')
+    if not re.search(r"(?:xtype|alias)\s*:\s*['\"](?:widget\.)?pve(?:Guest|Lxc)Summary['\"]",j):
+        raise RuntimeError('Guest Summary class not found; unsupported JavaScript layout.')
     anchor = re.compile(r"(?m)^__PACKAGE__->register_method\(\{\s*\n\s*name\s*=>\s*['\"]status['\"]\s*,\s*\n\s*path\s*=>\s*['\"]status['\"]\s*,\s*\n\s*method\s*=>\s*['\"]GET['\"]")
     matches = list(anchor.finditer(p))
     if len(matches) != 1 or 'package PVE::API2::Nodes::Nodeinfo;' not in p[:matches[0].start()]:

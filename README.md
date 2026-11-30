@@ -1,6 +1,6 @@
 # PVE CPU • GPU • Memory Modern Monitor
 
-![Version](https://img.shields.io/badge/version-0.1.7-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9.x-E57000)
 ![Python](https://img.shields.io/badge/Python-3-3776AB)
 ![NVIDIA](https://img.shields.io/badge/NVIDIA-GPU-76B900)
@@ -9,13 +9,13 @@
 ![Languages](https://img.shields.io/badge/Language-PT--BR%20%7C%20EN-blue)
 [![GitHub stars](https://img.shields.io/github/stars/BlackMix/pve-cpu--gpu-memory-modern-monitor)](https://github.com/BlackMix/pve-cpu--gpu-memory-modern-monitor/stargazers)
 
-Real-time hardware monitoring integrated directly into the Proxmox VE **Summary** page. Inspired by the Unraid dashboard, this project provides detailed CPU, RAM, and NVIDIA, AMD, and Intel GPU monitoring without requiring a separate dashboard, Docker, or Grafana.
+Real-time hardware monitoring integrated directly into the Proxmox VE host and LXC container **Summary** pages. Inspired by the Unraid dashboard, this project provides detailed CPU, RAM, and NVIDIA, AMD, and Intel GPU monitoring without requiring a separate dashboard, Docker, or Grafana.
 
 ![PVE CPU GPU Memory Modern Monitor — visual demonstration](assets/image.png)
 
 *Illustrative promotional image; the metrics and topology displayed by the plugin depend on the server's actual hardware.*
 
-> **v0.1.7:** Automatic NVIDIA, AMD, and Intel detection, embedded SVG vendor logos, multiple GPUs, English and Brazilian Portuguese localization, equal-height responsive cards, and multicolor GPU gradients. All previous UI fixes are included. The readable installer no longer embeds a Base64 archive.
+> **v0.2.0:** LXC hardware monitoring with CPU, Memory and GPU cards, cgroup v2 counters, explicit GPU device mappings and NVIDIA compute VRAM attribution. Preserves the host dashboard, SVG vendor logos, EN/PT-BR, responsive equal-height cards, gradients and readable installer. Upgrading to this version requires a guarded restart of the PVE management services because the authenticated API changes.
 
 ## Features
 
@@ -72,6 +72,22 @@ The temperature visualization uses a 0–85 °C reference scale, not an official
 
 The plugin does not install GPU drivers or infer VRAM from shared system memory. AMD and Intel collection has been tested with simulated data, not physical GPUs.
 
+### LXC — per-container monitoring (new in v0.2.0)
+
+Open the Summary page of any non-template LXC. The same three cards appear without installing an agent inside the container. QEMU VMs are not supported by this release.
+
+| Card | Container-scoped metrics |
+| --- | --- |
+| CPU | Effective cpuset (actual logical CPU IDs), physical topology of that set, effective CPU quota/capacity and aggregate CPU utilization from `cpu.stat` deltas |
+| Memory | `memory.current`, effective `memory.max`, file/reclaimable-slab cache excluding shmem, usage excluding cache, headroom to limit, swap usage/limit, anonymous/shared/kernel memory |
+| GPU | Explicit device mappings; NVIDIA compute VRAM attributed using process cgroups, per-device VRAM capacity, multicolor history, physical temperature/fan/power clearly marked as shared |
+
+CPU IDs show scheduling eligibility, not dedicated cores. The cgroup v2 CPU counters are aggregate: true per-thread container utilization is **not supported** (no eBPF backend yet). CPU percentage is normalized to the smaller of allowed logical CPU count and effective quota; short-window bursts may exceed 100%. Host CPU utilization is never substituted. Memory headroom is a limit calculation, not host free memory; cache and kernel accounting details can overlap.
+
+The collector recognizes standard `/sys/fs/cgroup/lxc/<id>` and `/sys/fs/cgroup/lxc.payload.<id>` (also `lxc.payload/<id>`) hierarchies. Missing/inactive cgroups display unavailable metrics. GPU detection recognizes explicit `devN` or `lxc.mount.entry` mappings of `/dev/nvidiaN`, `/dev/dri/cardN`, `/dev/dri/renderDN` or `/dev/dri`; a device allow rule alone is not treated as a mapping. Custom device names/hooks and live configuration changes not represented by these mappings may not be detected. Configured access does not guarantee working drivers or permissions inside the guest.
+
+NVIDIA VRAM is the observed sum of compute allocations reported by `nvidia-smi` for processes whose host cgroup belongs to the LXC; graphics allocations, MPS/other accounting limitations and driver-reserved memory are not covered. Physical GPU memory capacity is not a dedicated container limit. Per-container GPU engine usage and AMD/Intel per-container VRAM attribution are not implemented; they show **Not supported / Não suportado**. Temperature, fan and power describe the shared physical device, not the container's exclusive usage. The GPU card remains present when no GPU is mapped.
+
 ### Languages
 
 The interface follows the Proxmox language preference (`PVELangCookie` or `Proxmox.defaultLang`). Brazilian Portuguese and English are supported; other languages fall back to English. No Proxmox translation files are modified.
@@ -81,7 +97,7 @@ The interface follows the Proxmox language preference (`PVELangCookie` or `Proxm
 - Responsive, collapsible panel with automatic height recalculation and equal-height cards within each row.
 - Visual compatibility with light and dark themes.
 - Preserves the original Summary charts and components.
-- Authenticated API requiring the `Sys.Audit` permission on the node.
+- Authenticated host API requiring `Sys.Audit`; LXC API requiring `VM.Audit` for the requested VMID.
 - Lightweight Python 3 collector managed by systemd.
 - No additional ports, external telemetry, Docker, or compilation required.
 
@@ -123,7 +139,7 @@ The [readable install.sh](https://github.com/BlackMix/pve-cpu--gpu-memory-modern
 
 ### After installation
 
-Select the desired node in the Proxmox web interface and open **Summary**. Perform a hard refresh to bypass the browser cache: `Ctrl + Shift + R` on Windows/Linux or `Command + Shift + R` on macOS.
+Select the desired node or LXC in the Proxmox web interface and open **Summary**. Perform a hard refresh to bypass the browser cache: `Ctrl + Shift + R` on Windows/Linux or `Command + Shift + R` on macOS.
 
 ## Updating
 
@@ -135,7 +151,7 @@ bash install.sh check
 bash install.sh install
 ```
 
-The installer recognizes the original JavaScript blocks from versions 0.1.0 through 0.1.6 and the current version, and the previous collector when byte-identical to the known version. Unknown changes are rejected. No separate hotfixes are required. If the Perl API is unchanged, `pvedaemon` and `pveproxy` are not restarted; the collector is restarted only if necessary.
+The installer recognizes the original JavaScript blocks from versions 0.1.0 through 0.1.7 and the current version, and previous collectors/API patches when byte-identical to known versions. Upgrading from 0.1.7 changes the Perl API, so the installer must restart `pvedaemon` and `pveproxy` after its preflight checks. Unknown changes are rejected. No separate hotfixes are required. If the Perl API is unchanged, `pvedaemon` and `pveproxy` are not restarted; the collector is restarted only if necessary.
 
 ## Management
 
@@ -196,6 +212,14 @@ pvesh get /nodes/$(hostname -s)/hardware-monitor --output-format json-pretty
 
 The authenticated `GET /api2/json/nodes/{node}/hardware-monitor` endpoint reads the metrics snapshot from `/run/pve-hardware-monitor/metrics.json`. The file is written atomically, contains no credentials, and snapshots older than 15 seconds are rejected.
 
+**Retrieve LXC metrics (example CT 201):**
+
+```bash
+pvesh get /nodes/$(hostname -s)/hardware-monitor-lxc --vmid 201 --output-format json-pretty
+```
+
+`GET /api2/json/nodes/{node}/hardware-monitor-lxc?vmid=201` checks `VM.Audit` for `/vms/201`. Private snapshots are written under `/run/pve-hardware-monitor/lxc/` (root-only). The endpoint checks freshness, local LXC configuration, VMID and configuration fingerprint before returning data. No raw process IDs, process names or configuration contents are exposed. Shared GPU sensor values reflect device-wide activity.
+
 **HTTP 501 error (Method not implemented):** If `pvesh` works but the HTTPS API returns 501, the services may still be using an older version of the Perl module. Check the services, storage, and pending tasks first:
 
 ```bash
@@ -215,6 +239,9 @@ flowchart TD
     COL --> CPU[CPU / proc and sysfs]
     COL --> RAM[Memory / proc/meminfo]
     COL --> GPU[GPU / PCI / sysfs / nvidia-smi]
+    COL --> CT[LXC cgroup v2 and mapped devices]
+    COL --> PRIVATE[Private LXC snapshots]
+    API --> PRIVATE
 ```
 
 ## Project structure
@@ -252,11 +279,12 @@ Optional visual test (requires Playwright and Chromium at `/usr/bin/chromium`):
 
 ```bash
 python3 tests/smoke_ui.py
+python3 tests/smoke_lxc.py
 ```
 
 ## Compatibility and limitations
 
-This project is experimental and is not an official part of Proxmox VE. Previous fixes have been used on a PVE 9.3.1 host; the latest readable launcher has not yet been validated on a live Proxmox host. Local tests cover Linux metric collection, idempotency, recognition of previous patches, rollback, color thresholds, simulated preflight checks, and Chromium rendering with simulated ExtJS. Compatibility with future versions is not guaranteed.
+This project is experimental and is not an official part of Proxmox VE. Previous fixes have been used on a PVE 9.3.1 host; v0.2.0 has not yet been validated on a live Proxmox host. LXC accounting and GPU mapping tests use synthetic cgroup and GPU data; authorization is checked in the patch source, not against a live PVE ACL engine. Local tests cover Linux metric collection, idempotency, recognition of previous patches, rollback, color thresholds, simulated preflight checks, and Chromium rendering with simulated ExtJS. Compatibility with future versions is not guaranteed.
 
 Technical reference: [proxmox/pve-manager](https://github.com/proxmox/pve-manager) (`Summary.js` and `Nodes.pm`). The project does not depend on PVE-mods. SVG vendor logos are derived from [Simple Icons](https://github.com/simple-icons/simple-icons). Trademarks belong to their respective owners; no vendor affiliation or endorsement is implied.
 

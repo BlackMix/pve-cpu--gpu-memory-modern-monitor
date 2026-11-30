@@ -37,7 +37,7 @@ class GPU(unittest.TestCase):
         self.assertIsNone(c.intel_engine_usage('[{"engines":{"Render":{"busy":null}}}]'))
         self.assertEqual(c.intel_engine_usage('[{"engines":{"Render":{"busy":0}}}]'),0)
     def test_nvidia_bus(self):
-        with patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'),patch.object(c.subprocess,'run',return_value=SimpleNamespace(stdout='0, RTX 3090, 00000000:03:00.0, 620.73.04, 0, 1, 24576, 44, N/A, 49, 390\n')):
+        with patch.object(c.shutil,'which',return_value='/usr/bin/nvidia-smi'),patch.object(c.subprocess,'run',return_value=SimpleNamespace(stdout='0, RTX 3090, 00000000:03:00.0, 620.73.04, 0, 1, 24576, 44, N/A, 49, 390, 0\n')):
             g=c.query_nvidia()[0]
         self.assertEqual(g['bus'],'0000:03:00.0');self.assertEqual(g['usage'],0);self.assertIsNone(g['fan'])
 

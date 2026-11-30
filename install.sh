@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# PVE Hardware Monitor v0.1.7 — readable installer (no embedded payload).
+# PVE Hardware Monitor v0.2.0 — readable installer (no embedded payload).
 # Run from a reviewed checkout for an offline installation.
 # A standalone copy downloads one source archive from the official repository.
 set -euo pipefail
 umask 077
 
-readonly VERSION='0.1.7'
+readonly VERSION='0.2.0'
 readonly REPO='BlackMix/pve-cpu--gpu-memory-modern-monitor'
 
 usage() {
@@ -90,7 +90,7 @@ required = {
     'install.py', 'src/dashboard.js', 'src/collector.py',
     'src/endpoint.pm', 'src/pve-hardware-monitor.service',
 }
-legacy = re.compile(r'src/legacy/(?:dashboard-[A-Za-z0-9._-]+\.js|collector-v[A-Za-z0-9._-]+\.py)\Z')
+legacy = re.compile(r'src/legacy/(?:dashboard-[A-Za-z0-9._-]+\.js|collector-v[A-Za-z0-9._-]+\.py|endpoint-v[A-Za-z0-9._-]+\.pm)\Z')
 seen = set()
 roots = set()
 with tarfile.open(archive, 'r:gz') as package:

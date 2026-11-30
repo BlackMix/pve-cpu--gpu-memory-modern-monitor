@@ -14,7 +14,7 @@ sys.path[:0]=[str(ROOT),str(ROOT/'src')]
 import collector
 import install
 
-JS="Ext.define('PVE.node.Summary', { alias: 'widget.pveNodeSummary', pveSelNode: null });\n"
+JS="Ext.define('PVE.node.Summary', { alias: 'widget.pveNodeSummary', pveSelNode: null });\nExt.define('PVE.guest.Summary', { xtype: 'pveGuestSummary' });\n"
 PM="""package PVE::API2::Nodes::Nodeinfo;
 __PACKAGE__->register_method({
     name => 'status',
