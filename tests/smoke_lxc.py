@@ -15,7 +15,7 @@ with sync_playwright() as p:
       summaries.push(make('lxc',201),make('qemu',202));
     }''')
     page.add_script_tag(path=str(root/'src/dashboard.js'))
-    assert page.evaluate('PVEHardwareMonitor.version')=='0.2.2'
+    assert page.evaluate('PVEHardwareMonitor.version')=='0.2.3'
     assert page.evaluate('PVEHardwareMonitor.diagnostics()[0].lastError')=='Error: Transient insertion failure'
     page.locator('.phm-ct-cores .phm-core').first.wait_for()
     assert page.evaluate('attempts')==2
@@ -29,6 +29,12 @@ with sync_playwright() as p:
     assert page.get_by_text('CPU 22',exact=True).count()==1
     assert page.locator('.phm-cpu').inner_text().count('42.0%')==2
     assert 'Per-thread container utilization: Not supported' in page.locator('.phm-cpu').inner_text()
+    page.evaluate("sample.cpu.per_thread_status='ready';sample.cpu.threads.forEach((t,i)=>{t.usage=[0,30,56,97,12,1,2,3][i];t.core_index=t.core})")
+    page.wait_for_function("document.querySelector('.phm-ct-cores').textContent.includes('97.0%')")
+    assert page.locator('.phm-ct-cores .phm-fill').count()==8
+    assert page.locator('.phm-ct-cores .phm-fill').nth(6).count()==1
+    assert page.locator('.phm-ct-cores [aria-valuenow="97"]').count()==1
+    assert 'Per-thread CPU time' in page.locator('.phm-cpu').inner_text()
     assert '24.00 GiB' in page.locator('.phm-memory-card').inner_text()
     assert '8.00 GiB / 24.00 GiB' in page.locator('.phm-gpu-card').inner_text()
     assert 'Shared device sensors, not container consumption' in page.locator('.phm-gpu-card').inner_text()

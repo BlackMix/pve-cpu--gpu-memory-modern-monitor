@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Local read-only hardware sampling. No listening socket or external dependencies."""
 import json
+import ctypes
+import errno
+import platform
+import resource
+import struct
 from functools import lru_cache
 import logging
 import os
@@ -467,12 +472,102 @@ def container_gpu(g, cg, compute):
     return result
 
 
-def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
+# Counting-only software CPU clock, scoped to a cgroup and a logical CPU.
+# No sampling interrupts, BPF, sysctl changes or third-party tools.
+def open_cpu_clock(cgroup_fd, cpu):
+    nr = {'x86_64': 298, 'aarch64': 241, 'riscv64': 241}.get(platform.machine())
+    if nr is None or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise OSError(errno.ENOSYS, 'Unsupported perf syscall ABI')
+    # PERF_ATTR_SIZE_VER0 (64 bytes); native endian, zero remaining fields.
+    attr = ctypes.create_string_buffer(struct.pack('=II7Q', 1, 64, 0, 0, 0, 0, 0, 0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    fd = libc.syscall(ctypes.c_long(nr), ctypes.byref(attr), ctypes.c_int(cgroup_fd),
+                      ctypes.c_int(cpu), ctypes.c_int(-1), ctypes.c_ulong(4 | 8))
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
+class ContainerCPUClock:
+    """One persistent software counter per permitted CPU; owned by CT worker."""
+    def __init__(self):
+        self.entries = {}
+        self.retry = {}
+        self.last_log = None
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.budget = min(4096, max(0, soft - 128)) if soft != resource.RLIM_INFINITY else 4096
+
+    def drop(self, key):
+        entry = self.entries.pop(key, None)
+        if entry is not None:
+            os.close(entry[0])
+        self.retry.pop(key, None)
+
+    def retain(self, active):
+        for key in set(self.entries) | set(self.retry):
+            if key not in active:
+                self.drop(key)
+
+    def sample(self, vmid, cg, allowed):
+        now = time.monotonic()
+        identity = cg.stat()
+        keys = {cpu: (vmid, identity.st_dev, identity.st_ino, cpu) for cpu in allowed}
+        wanted = set(keys.values())
+        for key in set(self.entries) | set(self.retry):
+            if key[0] == vmid and key not in wanted:
+                self.drop(key)
+        values = dict.fromkeys(allowed)
+        warming = False
+        for cpu, key in sorted(keys.items()):
+            if self.retry.get(key, 0) > now:
+                continue
+            try:
+                if key not in self.entries:
+                    if len(self.entries) >= self.budget:
+                        raise OSError(errno.EMFILE, 'Perf descriptor budget reached')
+                    directory = os.open(cg, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        actual = os.fstat(directory)
+                        if (actual.st_dev, actual.st_ino) != key[1:3]:
+                            raise OSError(errno.ESTALE, 'Cgroup replaced')
+                        fd = open_cpu_clock(directory, cpu)
+                    finally:
+                        os.close(directory)
+                    self.entries[key] = (fd, None, None)
+                    self.retry.pop(key, None)
+                fd, old, old_at = self.entries[key]
+                raw = os.read(fd, 8)
+                at = time.monotonic_ns()
+                if len(raw) != 8:
+                    raise OSError(errno.EIO, 'Incomplete perf counter read')
+                count, = struct.unpack('=Q', raw)
+                self.entries[key] = (fd, count, at)
+                if old is None or at <= old_at or count < old:
+                    warming = True
+                    continue
+                # Divide by elapsed wall time, not cgroup-enabled time.
+                # 100% means one logical CPU was busy with this CT for the interval.
+                values[cpu] = round(min(100, 100 * (count-old)/(at-old_at)), 1)
+            except OSError as exc:
+                self.drop(key)
+                self.retry[key] = now + 30
+                if self.last_log is None or now-self.last_log >= 60:
+                    LOG.warning('LXC per-CPU perf unavailable for CT %s CPU %s: %s', vmid, cpu, exc)
+                    self.last_log = now
+        count = sum(v is not None for v in values.values())
+        status = 'ready' if count and count == len(values) else 'partial' if count else 'warming' if warming else 'unsupported'
+        return values, status, wanted
+
+
+def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now, clocks=None, active_clocks=None):
     import hashlib
     config = config_bytes.decode('utf-8',errors='replace')
     cg = ct_cgroup(vmid)
     status = 'running' if cg is not None else 'unavailable'
     threads, usage, capacity, mem = [], None, None, dict.fromkeys(('total','current','used','cache','buffers','free','available','swap_total','swap_used','anon','shmem','kernel'))
+    clock_status = 'unsupported'
     if cg is not None:
         # PVE 9 sets the payload affinity on /ns while the parent can retain
         # every host CPU. Use the namespace cpuset, not the parent's.
@@ -487,7 +582,22 @@ def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
         previous[vmid] = (identity,usage_usec,now,capacity)
         # IDs / topology are host IDs, not exclusive core ownership or per-thread load.
         topo = {t['id']:t for t in host_cpu.get('threads',[])}
-        threads = [{**topo.get(i,{'id':i,'socket':'?','core':str(i)}),'usage':None,'mhz':None} for i in sorted(allowed)]
+        # Match the host's dense core numbering even when CT affinity has holes.
+        first_cpu = {}
+        for i,t in sorted(topo.items()):
+            first_cpu.setdefault((t['socket'],t['core']), i)
+        host_groups = sorted(first_cpu, key=lambda k: (int(k[0]) if str(k[0]).isdigit() else 0, first_cpu[k]))
+        dense = {k:i for i,k in enumerate(host_groups)}
+        values = {}
+        if clocks is not None:
+            values, clock_status, keys = clocks.sample(vmid, cg, allowed)
+            if active_clocks is not None:
+                active_clocks.update(keys)
+        threads = []
+        for i in sorted(allowed):
+            thread = dict(topo.get(i,{'id':i,'socket':'?','core':str(i)}))
+            thread.update(usage=values.get(i), mhz=None, core_index=dense.get((thread['socket'],thread['core'])))
+            threads.append(thread)
         mem = ct_memory(cg)
     else:
         previous.pop(vmid,None)
@@ -495,7 +605,7 @@ def ct_sample(vmid, config_bytes, host_cpu, gpu_state, previous, now):
     fresh_compute = gpu_state.get('compute_timestamp') is not None and time.time()-gpu_state['compute_timestamp'] <= 15
     gpus = [container_gpu(g,cg,gpu_state.get('compute') if fresh_gpu and fresh_compute and cg is not None else None) for g in mapped_gpus(config,gpu_state.get('gpus',[]) if fresh_gpu else [])]
     return dict(version=1,scope='lxc',vmid=int(vmid),status=status,timestamp=time.time(),config_sha256=hashlib.sha256(config_bytes).hexdigest(),
-                cpu=dict(model=host_cpu.get('model','CPU'),cores=len({(t['socket'],t['core']) for t in threads}),threads=threads,usage=usage,capacity=capacity,temperatures=[]),
+                cpu=dict(model=host_cpu.get('model','CPU'),cores=len({(t['socket'],t['core']) for t in threads}),threads=threads,usage=usage,capacity=capacity,temperatures=[],per_thread_status=clock_status),
                 memory=mem,gpus=gpus,gpu_timestamp=gpu_state.get('compute_timestamp') or gpu_state.get('gpu_timestamp'),gpu_error=gpu_state.get('gpu_error') if fresh_gpu else 'sampling_unavailable')
 
 
@@ -512,9 +622,11 @@ def ct_worker(state,lock):
     directory.mkdir(mode=0o700,exist_ok=True)
     os.chmod(directory,0o700)
     previous = {}
+    clocks = ContainerCPUClock()
     while True:
         start = time.monotonic()
         seen = set()
+        active_clocks = set()
         try:
             with lock:
                 gpu = dict(state)
@@ -524,7 +636,7 @@ def ct_worker(state,lock):
                     continue
                 vmid = conf.stem
                 try:
-                    data = ct_sample(vmid,conf.read_bytes(),host_cpu,gpu,previous,time.monotonic())
+                    data = ct_sample(vmid,conf.read_bytes(),host_cpu,gpu,previous,time.monotonic(),clocks,active_clocks)
                     write_snapshot(directory/f'{vmid}.json',data,0o600)
                     seen.add(vmid)
                 except (OSError,ValueError):
@@ -536,6 +648,8 @@ def ct_worker(state,lock):
                 previous.pop(vmid,None)
         except Exception:
             LOG.exception('LXC sampling failed')
+        finally:
+            clocks.retain(active_clocks)
         time.sleep(max(.05,1-(time.monotonic()-start)))
 
 

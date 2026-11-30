@@ -1,7 +1,7 @@
 // BEGIN PVE-HARDWARE-MONITOR
 (function () {
     'use strict';
-    const VERSION = '0.2.2';
+    const VERSION = '0.2.3';
     if (window.PVEHardwareMonitor) return;
     const CSS = `
     .phm {display:flow-root; padding:10px; font-size:12px; line-height:1.4; color:inherit;}
@@ -14,8 +14,8 @@
     .phm-value {font-size:18px; font-weight:600; white-space:nowrap; font-variant-numeric:tabular-nums;}
     .phm-cores {display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); grid-auto-rows:1fr; gap:6px; flex:1 0 auto;}
     .phm-core {display:flex; flex-direction:column; justify-content:space-between; border:1px solid rgba(128,128,128,.22); border-radius:5px; padding:6px; min-width:0;}
-    .phm-ct-cores {margin-top:8px; grid-auto-rows:minmax(55px,1fr);}
-    .phm-ct-cores .phm-core {justify-content:flex-start;}
+    .phm-ct-cores {margin-top:8px; grid-auto-rows:auto; flex:0 0 auto; align-content:start; grid-template-columns:repeat(auto-fit,minmax(140px,1fr));}
+    .phm-ct-cores .phm-core {justify-content:flex-start; gap:4px;}
     .phm-ct-cores .phm-row {font-size:11px; flex-wrap:wrap;}
     .phm-cpu-ids {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;align-content:flex-start;flex:1 0 auto;}
     .phm-cpu-id {border:1px solid rgba(128,128,128,.3);background:rgba(128,128,128,.08);border-radius:4px;padding:5px 8px;font-variant-numeric:tabular-nums;}
@@ -74,6 +74,9 @@
     "Allowed logical CPUs (shared)": "CPUs lógicas permitidas (compartilhadas)",
     "Effective CPU capacity": "Capacidade efetiva de CPU",
     "CPU utilization relative to capacity": "Uso da CPU em relação à capacidade",
+    "Waiting for CPU samples…": "Aguardando amostras de CPU…",
+    "Partial CPU coverage": "Cobertura parcial de CPU",
+    "Per-thread CPU time · cgroup perf · 100% = one logical CPU": "Tempo de CPU por thread · perf cgroup · 100% = uma CPU lógica",
     "Per-thread container utilization": "Uso individual por thread do container",
     "Container memory · cgroup v2": "Memória do container · cgroup v2",
     "Memory limit": "Limite de memória",
@@ -203,8 +206,11 @@
         threads.forEach(x=>{const key=`${x.socket}:${x.core}`;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(x);});
         const ordered=[...groups.values()].map(xs=>xs.slice().sort((a,b)=>Number(a.id)-Number(b.id))).sort((a,b)=>Number(a[0].socket)-Number(b[0].socket)||Number(a[0].id)-Number(b[0].id));
         const multipleSockets=new Set(threads.map(x=>String(x.socket))).size>1;
-        const body=ordered.map((xs,i)=>`<div class="phm-core"><div class="phm-core-label" title="${t('Socket')} ${esc(xs[0].socket)} · ${t('Hardware core ID')} ${esc(xs[0].core)}">${multipleSockets?`${t('Socket')} ${esc(xs[0].socket)} · `:''}${t('Core')} ${String(i).padStart(2,'0')}</div>${xs.map(x=>`<div title="${esc(t('Per-thread container utilization')+': '+unsupported())}">${row(`CPU ${esc(String(x.id).padStart(2,'0'))}`,`<span class="phm-sub">${t('Allowed')}</span>`)}</div>`).join('')}</div>`).join('');
-        return `<div class="phm-card phm-cpu"><div class="phm-head"><div><div class="phm-title">${t('Container CPU')} · ${esc(cpu.model)}</div><div class="phm-sub">${threads.length?`${esc(cpu.cores)} ${t('cores')} / ${threads.length} ${t('threads')}`:unsupported()}</div></div><div class="phm-value" style="color:${loadColor(cpu.usage)}">${ptxt(cpu.usage)}</div></div>${gpuMetric(t('CPU utilization relative to capacity'),cpu.usage,ptxt(cpu.usage))}${row(t('Effective CPU capacity'),valid(cpu.capacity)?cpu.capacity.toFixed(2):unsupported())}<div class="phm-line"></div><div class="phm-sub">${t('Allowed logical CPUs grouped by physical core')}</div><div class="phm-cores phm-ct-cores">${body||unsupported()}</div><div class="phm-note">${t('Per-thread container utilization')}: ${unsupported()}</div></div>`;
+        const body=ordered.map((xs,i)=>`<div class="phm-core"><div class="phm-core-label" title="${t('Socket')} ${esc(xs[0].socket)} · ${t('Hardware core ID')} ${esc(xs[0].core)}">${multipleSockets?`${t('Socket')} ${esc(xs[0].socket)} · `:''}${t('Core')} ${String(xs[0].core_index ?? i).padStart(2,'0')}</div>${xs.map(x=>`<div title="${esc(t('Per-thread container utilization')+': '+ptxt(x.usage))}">${metric(`CPU ${esc(String(x.id).padStart(2,'0'))}`,x.usage,ptxt(x.usage),loadColor(x.usage))}</div>`).join('')}</div>`).join('');
+        const state=cpu.per_thread_status;
+        const note=state==='ready'?t('Per-thread CPU time · cgroup perf · 100% = one logical CPU'):state==='partial'?t('Partial CPU coverage'):state==='warming'?t('Waiting for CPU samples…'):`${t('Per-thread container utilization')}: ${unsupported()}`;
+        const legend=`<div class="phm-legend" aria-label="${t('CPU usage color thresholds')}">${[[0,'&lt; 30%'],[30,'30–55%'],[56,'&gt; 55–90%'],[91,'&gt; 90%']].map(([v,label])=>`<span><i class="phm-dot" style="background:${loadColor(v)}"></i>${label}</span>`).join('')}</div>`;
+        return `<div class="phm-card phm-cpu"><div class="phm-head"><div><div class="phm-title">${t('Container CPU')} · ${esc(cpu.model)}</div><div class="phm-sub">${threads.length?`${esc(cpu.cores)} ${t('cores')} / ${threads.length} ${t('threads')}`:unsupported()}</div></div><div class="phm-value" style="color:${loadColor(cpu.usage)}">${ptxt(cpu.usage)}</div></div>${gpuMetric(t('CPU utilization relative to capacity'),cpu.usage,ptxt(cpu.usage))}${row(t('Effective CPU capacity'),valid(cpu.capacity)?cpu.capacity.toFixed(2):unsupported())}<div class="phm-line"></div><div class="phm-sub">${t('Allowed logical CPUs grouped by physical core')}</div><div class="phm-cores phm-ct-cores">${body||unsupported()}</div>${legend}<div class="phm-note">${note}</div></div>`;
     }
     function renderContainerMemory(m) {
         const fields=[['used','Used excluding cache'],['cache','File and reclaimable slab cache'],['free','Headroom to limit']];

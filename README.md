@@ -1,6 +1,6 @@
 # PVE CPU • GPU • Memory Modern Monitor
 
-![Version](https://img.shields.io/badge/version-0.2.2-blue)
+![Version](https://img.shields.io/badge/version-0.2.3-blue)
 ![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9.x-E57000)
 ![Python](https://img.shields.io/badge/Python-3-3776AB)
 ![NVIDIA](https://img.shields.io/badge/NVIDIA-GPU-76B900)
@@ -14,6 +14,8 @@ Real-time hardware monitoring integrated directly into the Proxmox VE host and L
 ![PVE CPU GPU Memory Modern Monitor — visual demonstration](assets/image.png)
 
 *Illustrative promotional image; the metrics and topology displayed by the plugin depend on the server's actual hardware.*
+
+> **v0.2.3:** Adds optional per-logical-CPU LXC utilization via Linux `perf_event_open` software CPU-clock counters scoped to the container cgroup. No extra packages or sysctl changes. Requires kernel support and permission to open perf events. Falls back to Not supported for unavailable counters. Updates from intact v0.2.2 restart only the collector.
 
 > **v0.2.2:** Restores the independent NVIDIA host metrics query; obtains device minors from the NVIDIA procfs interface by PCI bus ID. Missing minor numbers no longer discard host metrics. NVIDIA query failures are logged at most once per minute. Also fixes the effective CPU set on PVE namespace cgroups (`/ns`), restores a grouped core grid for LXCs, and adds explicitly labelled shared-device GPU utilization alongside container compute VRAM. Per-thread container CPU and exclusive GPU engine usage remain unsupported. Upgrade from an intact v0.2.0/0.2.1 requires only a collector restart.
 
@@ -82,11 +84,13 @@ Open the Summary page of any non-template LXC. The same three cards appear witho
 
 | Card | Container-scoped metrics |
 | --- | --- |
-| CPU | Effective cpuset (actual logical CPU IDs), physical topology of that set, effective CPU quota/capacity and aggregate CPU utilization from `cpu.stat` deltas |
+| CPU | Effective cpuset (actual logical CPU IDs), physical topology of that set, effective CPU quota/capacity aggregate CPU utilization from `cpu.stat` deltas, and per-logical-CPU utilization via cgroup-scoped perf counters when supported |
 | Memory | `memory.current`, effective `memory.max`, file/reclaimable-slab cache excluding shmem, usage excluding cache, headroom to limit, swap usage/limit, anonymous/shared/kernel memory |
 | GPU | Explicit device mappings; NVIDIA compute VRAM attributed using process cgroups, per-device VRAM capacity, multicolor history, physical temperature/fan/power clearly marked as shared |
 
-CPU IDs show scheduling eligibility, not dedicated cores. The cgroup v2 CPU counters are aggregate: true per-thread container utilization is **not supported** (no eBPF backend yet). CPU percentage is normalized to the smaller of allowed logical CPU count and effective quota; short-window bursts may exceed 100%. Host CPU utilization is never substituted. Memory headroom is a limit calculation, not host free memory; cache and kernel accounting details can overlap.
+CPU IDs show scheduling eligibility, not dedicated cores. Per-logical-CPU utilization uses cgroup-scoped software CPU-clock counters when available (100% = one logical CPU busy with the container during the sampling interval). Missing counters are marked Not supported; the aggregate cgroup v2 CPU usage continues working. Kernel support (`CONFIG_PERF_EVENTS`, `CONFIG_CGROUP_PERF`) and perf permissions are required. Counter coverage is capped at 4096 descriptors or the process limit minus 128, whichever is lower. No kernel parameters are changed. CPU percentage is normalized to the smaller of allowed logical CPU count and effective quota; short-window bursts may exceed 100%. Host CPU utilization is never substituted. Memory headroom is a limit calculation, not host free memory; cache and kernel accounting details can overlap.
+
+If per-thread utilization remains unavailable, inspect `journalctl -u pve-hardware-monitor -n 50 --no-pager` for perf permission or kernel errors. Do not weaken host security settings just to enable these counters. The first sample after a counter opens is intentionally unavailable.
 
 The collector recognizes standard `/sys/fs/cgroup/lxc/<id>` and `/sys/fs/cgroup/lxc.payload.<id>` (also `lxc.payload/<id>`) hierarchies. Missing/inactive cgroups display unavailable metrics. GPU detection recognizes explicit `devN` or `lxc.mount.entry` mappings of `/dev/nvidiaN`, `/dev/dri/cardN`, `/dev/dri/renderDN` or `/dev/dri`; a device allow rule alone is not treated as a mapping. Custom device names/hooks and live configuration changes not represented by these mappings may not be detected. Configured access does not guarantee working drivers or permissions inside the guest.
 
