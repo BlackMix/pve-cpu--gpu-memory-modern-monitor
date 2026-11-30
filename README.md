@@ -1,6 +1,6 @@
 # PVE CPU • GPU • Memory Modern Monitor
 
-![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.1-blue)
 ![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9.x-E57000)
 ![Python](https://img.shields.io/badge/Python-3-3776AB)
 ![NVIDIA](https://img.shields.io/badge/NVIDIA-GPU-76B900)
@@ -14,6 +14,8 @@ Real-time hardware monitoring integrated directly into the Proxmox VE host and L
 ![PVE CPU GPU Memory Modern Monitor — visual demonstration](assets/image.png)
 
 *Illustrative promotional image; the metrics and topology displayed by the plugin depend on the server's actual hardware.*
+
+> **v0.2.1:** Fixes LXC Summary discovery and retries transient insertion failures. Adds browser diagnostics (`window.PVEHardwareMonitor.diagnostics()`). Upgrading from an intact v0.2.0 does not require a PVE service restart.
 
 > **v0.2.0:** LXC hardware monitoring with CPU, Memory and GPU cards, cgroup v2 counters, explicit GPU device mappings and NVIDIA compute VRAM attribution. Preserves the host dashboard, SVG vendor logos, EN/PT-BR, responsive equal-height cards, gradients and readable installer. Upgrading to this version requires a guarded restart of the PVE management services because the authenticated API changes.
 

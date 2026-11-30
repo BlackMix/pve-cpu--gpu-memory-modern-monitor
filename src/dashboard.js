@@ -1,6 +1,8 @@
 // BEGIN PVE-HARDWARE-MONITOR
 (function () {
     'use strict';
+    const VERSION = '0.2.1';
+    if (window.PVEHardwareMonitor) return;
     const CSS = `
     .phm {display:flow-root; padding:10px; font-size:12px; line-height:1.4; color:inherit;}
     .phm-grid.phm-no-gpu {grid-template-columns:minmax(0,2fr) minmax(250px,1fr);}
@@ -231,15 +233,22 @@
         }
         while(a.childNodes.length>b.childNodes.length)a.lastChild.remove();
     }
-    function attach(summary) {
-        const selected=summary.pveSelNode && summary.pveSelNode.data;
-        const node=selected && selected.node;
-        const ct=selected && selected.type==='lxc';
-        const vmid=ct?String(selected.vmid):null;
-        if(!node|| (selected.type&&selected.type!=='node'&&!ct)|| (ct&&(!/^\d+$/.test(vmid)||selected.template)))return;
-        if(summary.getComponent('phm-live-panel'))return;
+    function target(summary) {
+        const selected = summary.pveSelNode && summary.pveSelNode.data;
+        if (!selected || !selected.node) return null;
+        const ct = selected.type === 'lxc';
+        if (selected.type && selected.type !== 'node' && !ct) return null;
+        const vmid = ct ? String(selected.vmid) : null;
+        if (ct && (!/^\d+$/.test(vmid) || selected.template === true || Number(selected.template) === 1)) return null;
+        const node = String(selected.node);
+        return {node, ct, vmid, key: JSON.stringify([node, ct, vmid])};
+    }
+    function attach(summary, selection) {
+        const {node, ct, vmid, key} = selection;
         if(!document.getElementById('phm-styles')) {const s=document.createElement('style');s.id='phm-styles';s.textContent=CSS;document.head.appendChild(s);}
         const panel=Ext.create('Ext.panel.Panel', {itemId:'phm-live-panel',title:t('Hardware Monitor · Live'),height:85,iconCls:'fa fa-tachometer',collapsible:true,margin:'0 5 5 5',bodyPadding:0,html:`<div class="phm"><div class="phm-status">${t('Waiting for hardware monitor…')}</div><div class="phm-grid"></div></div>`});
+        panel.phmTargetKey = key;
+        const currentTarget = () => target(summary)?.key === key;
         const panelId=++gpuPanelSequence;
         let timer=null, busy=false, dead=false, lastGPU=null, history=new Map();
         // PHM layout hotfix 0.1.2: ExtJS does not observe manual HTML updates.
@@ -258,11 +267,11 @@
         }
         function status(message) {const el=panel.body && panel.body.dom.querySelector('.phm-status');if(el)el.textContent=message;queueFit();}
         function poll() {
-            if(dead||busy||document.hidden||panel.collapsed||!panel.rendered||!panel.isVisible(true))return;
+            if(dead||busy||document.hidden||panel.collapsed||!panel.rendered||!panel.isVisible(true)||!currentTarget())return;
             busy=true;
             Ext.Ajax.request({url:'/api2/json/nodes/'+encodeURIComponent(node)+(ct?'/hardware-monitor-lxc?vmid='+encodeURIComponent(vmid):'/hardware-monitor'),method:'GET',timeout:5000,disableCaching:true,
                 callback: function(opts,ok,res) {
-                    busy=false;if(dead||panel.destroyed||!panel.body)return;
+                    busy=false;if(dead||panel.destroyed||!panel.body||!currentTarget())return;
                     if(!ok){const grid=panel.body.dom.querySelector('.phm-grid');if(ct&&grid){grid.replaceChildren();history.clear();lastGPU=null;}status(`${t('Hardware monitor unavailable')} (HTTP ${(res && res.status)||0}) · ${t('retrying')}`);return;}
                     try {
                         const data=JSON.parse(res.responseText).data;
@@ -288,28 +297,69 @@
         panel.on('expand',()=>{queueFit();poll();});
         try {
             summary.insert(0,panel);
+            if (summary.getComponent('phm-live-panel') !== panel) {
+                throw new Error('Panel not present after insert');
+            }
         } catch(e) {
-            if(!panel.destroyed)panel.destroy();
+            if (summary.getComponent('phm-live-panel') === panel && typeof summary.remove === 'function') {
+                summary.remove(panel, true);
+            } else if (!panel.destroyed && typeof panel.destroy === 'function') {
+                panel.destroy();
+            }
             throw e;
         }
     }
-    // Discover the native, already-rendered Summary. Never override initComponent
-    // or callParent: ExtJS relies on caller metadata that strict functions hide.
-    const attempted = new WeakSet();
-    function scan() {
-        try {
-            if(document.hidden)return;
-            for(const summary of new Set([...Ext.ComponentQuery.query('pveNodeSummary'),...Ext.ComponentQuery.query('pveGuestSummary'),...Ext.ComponentQuery.query('pveLxcSummary')])) {
-                const selected=summary.pveSelNode && summary.pveSelNode.data;
-                if(!selected || (selected.type && !['node','lxc'].includes(selected.type)))continue;
-                if(!summary.rendered || summary.destroyed || summary.destroying ||
-                   !summary.isVisible(true) || attempted.has(summary))continue;
-                attempted.add(summary);
-                try { attach(summary); }
-                catch(e) { console.error('PVE Hardware Monitor: attachment failed',e); }
+    // Discover rendered native panels without overriding ExtJS initComponent.
+    // Retry failed attachments; never permanently mark a component on failure.
+    const retry = new WeakMap();
+    const selectors = ['pveNodeSummary', 'pveGuestSummary', 'pveLxcSummary'];
+    const discoveryErrors = new Set();
+    function discover() {
+        const summaries = new Set();
+        for (const selector of selectors) {
+            try { for (const summary of Ext.ComponentQuery.query(selector)) summaries.add(summary); }
+            catch(e) {
+                if (!discoveryErrors.has(selector)) {
+                    discoveryErrors.add(selector);
+                    console.warn('PVE Hardware Monitor: discovery failed for '+selector, e);
+                }
             }
-        } catch(e) { console.error('PVE Hardware Monitor: discovery failed',e); }
+        }
+        return summaries;
     }
+    function scan() {
+        if (document.hidden) return;
+        for (const summary of discover()) {
+            try {
+                if (!summary.rendered || summary.destroyed || summary.destroying || !summary.isVisible(true)) continue;
+                const selection = target(summary);
+                const existing = summary.getComponent('phm-live-panel');
+                if (existing && selection && existing.phmTargetKey === selection.key) continue;
+                // A reused Summary must never retain a different CT's metrics.
+                if (existing) summary.remove(existing, true);
+                if (!selection) continue;
+                const failed = retry.get(summary);
+                if (failed && failed.key === selection.key && Date.now() < failed.until) continue;
+                try { attach(summary, selection); retry.delete(summary); }
+                catch(e) {
+                    retry.set(summary,{key:selection.key,until:Date.now()+5000,error:String(e)});
+                    console.error('PVE Hardware Monitor: attachment failed',e);
+                }
+            } catch(e) { console.error('PVE Hardware Monitor: summary inspection failed',e); }
+        }
+    }
+    // Public, read-only diagnostic output; no API credentials or metrics.
+    window.PVEHardwareMonitor = Object.freeze({
+        version: VERSION,
+        diagnostics: () => Array.from(discover(), summary => ({
+            xtype: summary.getXType ? summary.getXType() : null,
+            rendered: !!summary.rendered,
+            visible: summary.isVisible(true),
+            target: target(summary),
+            attached: !!summary.getComponent('phm-live-panel'),
+            lastError: retry.get(summary)?.error || null
+        }))
+    });
     Ext.onReady(function(){ scan(); setInterval(scan,1000); });
 })();
 // END PVE-HARDWARE-MONITOR
